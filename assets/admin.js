@@ -47,6 +47,16 @@
 		return 'both';
 	}
 
+	// Highlight the button for whatever is missing, so the likely click stands out.
+	function highlight(buttons, title, desc) {
+		var mode = defaultMode(title, desc);
+		buttons.forEach(function (b) { b.classList.toggle('button-primary', b.dataset.mode === mode); });
+	}
+
+	function setBusy(buttons, busy) {
+		buttons.forEach(function (b) { b.disabled = busy; });
+	}
+
 	function applyResult(mode, d, titleEl, descEl) {
 		if (mode !== 'description') { titleEl.value = d.title; titleEl.dispatchEvent(new Event('input')); }
 		if (mode !== 'title') { descEl.value = d.description; descEl.dispatchEvent(new Event('input')); }
@@ -67,15 +77,14 @@
 	}
 
 	function setupMetaBox() {
-		var gen = document.getElementById('aimg-generate');
-		if (!gen) return;
+		var gens = Array.prototype.slice.call(document.querySelectorAll('.aimg-gen'));
+		if (!gens.length) return;
 		var save = document.getElementById('aimg-save');
 		var status = document.getElementById('aimg-status');
 		var title = document.getElementById('aimg-title');
 		var desc = document.getElementById('aimg-desc');
 		var focus = document.getElementById('aimg-focus');
-		var modeSel = document.getElementById('aimg-mode');
-		modeSel.value = defaultMode(title.value, desc.value);
+		highlight(gens, title.value, desc.value);
 
 		function postId() {
 			if (cfg.taxonomy) return cfg.postId;
@@ -92,11 +101,11 @@
 			status.style.color = ok === false ? '#d63638' : (ok ? '#00a32a' : '#646970');
 		}
 
-		gen.addEventListener('click', function () {
+		gens.forEach(function (gen) { gen.addEventListener('click', function () {
 			var live = liveEditorData();
-			gen.disabled = true;
-			say('Generating…');
-			var mode = modeSel.value;
+			setBusy(gens, true);
+			var mode = gen.dataset.mode;
+			say(mode === 'both' ? 'Generating title and description…' : 'Generating ' + mode + '…');
 			request('aimg_generate', {
 				post_id: postId(),
 				focus: focus.value,
@@ -111,9 +120,9 @@
 			}).catch(function (e) {
 				say(e.message, false);
 			}).finally(function () {
-				gen.disabled = false;
+				setBusy(gens, false);
 			});
-		});
+		}); });
 
 		save.addEventListener('click', function () {
 			save.disabled = true;
@@ -178,23 +187,22 @@
 			var title = box.querySelector('.aimg-qe-title');
 			var desc = box.querySelector('.aimg-qe-desc');
 			var focus = box.querySelector('.aimg-qe-focus');
-			var btn = box.querySelector('.aimg-qe-generate');
+			var btns = Array.prototype.slice.call(box.querySelectorAll('.aimg-qe-gen'));
 			var status = box.querySelector('.aimg-qe-status');
-			var modeSel = box.querySelector('.aimg-qe-mode');
 
 			title.value = data ? data.dataset.title : '';
 			desc.value = data ? data.dataset.desc : '';
 			focus.value = '';
 			status.textContent = '';
-			modeSel.value = defaultMode(title.value, desc.value);
+			highlight(btns, title.value, desc.value);
 			bindCounter(title, box.querySelector('.aimg-qe-count-title'), cfg.titleMax || 60);
 			bindCounter(desc, box.querySelector('.aimg-qe-count-desc'), cfg.descMax || 155);
 
-			btn.onclick = function () {
-				btn.disabled = true;
+			btns.forEach(function (btn) { btn.onclick = function () {
+				setBusy(btns, true);
+				var mode = btn.dataset.mode;
 				status.style.color = '#646970';
-				status.textContent = 'Generating…';
-				var mode = modeSel.value;
+				status.textContent = mode === 'both' ? 'Generating title and description…' : 'Generating ' + mode + '…';
 				request('aimg_generate', {
 					post_id: objId,
 					focus: focus.value,
@@ -211,8 +219,8 @@
 						status.style.color = '#d63638';
 						status.textContent = e.message;
 					})
-					.finally(function () { btn.disabled = false; });
-			};
+					.finally(function () { setBusy(btns, false); });
+			}; });
 			return ret;
 		};
 	}
