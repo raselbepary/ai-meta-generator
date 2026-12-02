@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       AI Meta Generator
  * Description:       Generate SEO meta titles and descriptions with AI using your own API key (OpenRouter, DeepSeek, Anthropic, OpenAI or any OpenAI-compatible API). Saves to Yoast SEO, Rank Math, SEOPress, or outputs its own tags.
- * Version:           1.4.0
+ * Version:           1.5.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * License:           GPL-2.0-or-later
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class AIMG_Plugin {
 
 	const OPT        = 'aimg_settings';
-	const VERSION    = '1.4.0';
+	const VERSION    = '1.5.0';
 	const BULK_LIMIT = 20;
 
 	public static function init() {
@@ -344,7 +344,7 @@ final class AIMG_Plugin {
 			];
 			$body    = [
 				'model'      => $model,
-				'max_tokens' => 800,
+				'max_tokens' => 2000,
 				'system'     => $system,
 				'messages'   => [ [ 'role' => 'user', 'content' => $user ] ],
 			];
@@ -359,8 +359,8 @@ final class AIMG_Plugin {
 			}
 			$body = [
 				'model'       => $model,
-				'max_tokens'  => 800,
-				'temperature' => 0.7,
+				'max_tokens'  => 2000,
+				'temperature' => 0.5,
 				'messages'    => [
 					[ 'role' => 'system', 'content' => $system ],
 					[ 'role' => 'user', 'content' => $user ],
@@ -397,25 +397,142 @@ final class AIMG_Plugin {
 					$text .= $block['text'];
 				}
 			}
+			$finish = (string) ( $json['stop_reason'] ?? '' );
 		} else {
-			$text = $json['choices'][0]['message']['content'] ?? '';
+			$msg     = $json['choices'][0]['message'] ?? [];
+			$content = $msg['content'] ?? '';
+			// Some providers return content as an array of parts.
+			if ( is_array( $content ) ) {
+				$parts = '';
+				foreach ( $content as $part ) {
+					$parts .= is_array( $part ) ? (string) ( $part['text'] ?? '' ) : (string) $part;
+				}
+				$content = $parts;
+			}
+			$text   = (string) $content;
+			$finish = (string) ( $json['choices'][0]['finish_reason'] ?? '' );
 		}
 
 		if ( '' === trim( (string) $text ) ) {
+			if ( in_array( $finish, [ 'length', 'max_tokens' ], true ) ) {
+				return new WP_Error( 'aimg_empty', 'The model used up its token limit while "thinking" and returned no answer. Pick a non-reasoning model (e.g. deepseek/deepseek-chat instead of deepseek-r1).' );
+			}
 			return new WP_Error( 'aimg_empty', 'The model returned an empty response. Try another model.' );
 		}
 		return $text;
 	}
 
-	private static function parse_json( $text ) {
-		$text  = preg_replace( '/^```(?:json)?|```$/m', '', trim( $text ) );
-		$start = strpos( $text, '{' );
-		$end   = strrpos( $text, '}' );
-		if ( false === $start || false === $end ) {
-			return null;
+	/**
+	 * Pull { title, description } out of whatever the model returned.
+	 * Handles <think> blocks, code fences, extra text, smart quotes,
+	 * alternative key names and slightly broken JSON.
+	 */
+	public static function parse_json( $text ) {
+		$text = (string) $text;
+		// Remove reasoning blocks (DeepSeek R1, Qwen, etc.).
+		$text = preg_replace( '/<(think|thinking|reasoning)>.*?<\/\1>/is', '', $text );
+		$text = preg_replace( '/^.*<\/(think|thinking|reasoning)>/is', '', $text );
+		// Remove code fences.
+		$text = preg_replace( '/```[a-zA-Z]*\s*/', '', $text );
+		$text = trim( $text );
+
+		// Try every balanced {...} block, last one first (the answer is usually last).
+		$blocks = [];
+		$len    = strlen( $text );
+		for ( $i = 0; $i < $len; $i++ ) {
+			if ( '{' !== $text[ $i ] ) {
+				continue;
+			}
+			$depth = 0;
+			$in_str = false;
+			for ( $j = $i; $j < $len; $j++ ) {
+				$c = $text[ $j ];
+				if ( $in_str ) {
+					if ( '\\' === $c ) {
+						$j++;
+					} elseif ( '"' === $c ) {
+						$in_str = false;
+					}
+					continue;
+				}
+				if ( '"' === $c ) {
+					$in_str = true;
+				} elseif ( '{' === $c ) {
+					$depth++;
+				} elseif ( '}' === $c ) {
+					$depth--;
+					if ( 0 === $depth ) {
+						$blocks[] = substr( $text, $i, $j - $i + 1 );
+						break;
+					}
+				}
+			}
 		}
-		$data = json_decode( substr( $text, $start, $end - $start + 1 ), true );
-		return ( is_array( $data ) && isset( $data['title'], $data['description'] ) ) ? $data : null;
+		foreach ( array_reverse( $blocks ) as $block ) {
+			foreach ( [ $block, self::repair_json( $block ) ] as $candidate ) {
+				$data = json_decode( $candidate, true );
+				if ( is_array( $data ) ) {
+					$found = self::pick_fields( $data );
+					if ( $found ) {
+						return $found;
+					}
+				}
+			}
+		}
+
+		// Last resort: grab "title": "..." and "description": "..." with a regex.
+		$t = self::regex_field( $text, [ 'title', 'meta_title', 'metaTitle', 'seo_title' ] );
+		$d = self::regex_field( $text, [ 'description', 'meta_description', 'metaDescription', 'seo_description' ] );
+		if ( '' !== $t && '' !== $d ) {
+			return [ 'title' => $t, 'description' => $d ];
+		}
+
+		// Plain-text answers like "Title: ...\nDescription: ...".
+		if ( preg_match( '/(?:meta\s*)?title\s*[:\-]\s*(.+)/i', $text, $mt ) && preg_match( '/(?:meta\s*)?description\s*[:\-]\s*(.+)/i', $text, $md ) ) {
+			return [ 'title' => trim( $mt[1], " *\"'" ), 'description' => trim( $md[1], " *\"'" ) ];
+		}
+		return null;
+	}
+
+	private static function pick_fields( $data ) {
+		// Accept nested shapes like { "meta": { ... } }.
+		if ( isset( $data['meta'] ) && is_array( $data['meta'] ) ) {
+			$data = $data['meta'];
+		}
+		$lower = array_change_key_case( $data, CASE_LOWER );
+		$t     = '';
+		$d     = '';
+		foreach ( [ 'title', 'meta_title', 'metatitle', 'seo_title', 'meta title' ] as $k ) {
+			if ( ! empty( $lower[ $k ] ) && is_string( $lower[ $k ] ) ) {
+				$t = $lower[ $k ];
+				break;
+			}
+		}
+		foreach ( [ 'description', 'meta_description', 'metadescription', 'seo_description', 'meta description', 'desc' ] as $k ) {
+			if ( ! empty( $lower[ $k ] ) && is_string( $lower[ $k ] ) ) {
+				$d = $lower[ $k ];
+				break;
+			}
+		}
+		return ( '' !== $t && '' !== $d ) ? [ 'title' => $t, 'description' => $d ] : null;
+	}
+
+	private static function repair_json( $s ) {
+		// Smart quotes -> straight quotes, drop trailing commas, raw newlines in strings.
+		$s = str_replace( [ "\u{201C}", "\u{201D}" ], '"', $s );
+		$s = preg_replace( '/,\s*([}\]])/', '$1', $s );
+		$s = str_replace( [ "\r\n", "\n", "\r" ], ' ', $s );
+		return $s;
+	}
+
+	private static function regex_field( $text, $keys ) {
+		foreach ( $keys as $k ) {
+			if ( preg_match( '/["\']?' . preg_quote( $k, '/' ) . '["\']?\s*:\s*"((?:[^"\\\\]|\\\\.)*)"/i', $text, $m ) ) {
+				$v = json_decode( '"' . $m[1] . '"' );
+				return is_string( $v ) ? $v : stripslashes( $m[1] );
+			}
+		}
+		return '';
 	}
 
 	private static function fit( $str, $max ) {
@@ -543,14 +660,22 @@ final class AIMG_Plugin {
 		}
 		$user .= "\nContent: " . ( '' !== $page['content'] ? $page['content'] : '(none - use the title)' );
 
-		$text = self::call_ai( $system, $user );
-		if ( is_wp_error( $text ) ) {
-			return $text;
+		$data = null;
+		$text = '';
+		for ( $attempt = 1; $attempt <= 2 && ! $data; $attempt++ ) {
+			$prompt = $user;
+			if ( $attempt > 1 ) {
+				$prompt .= "\n\nIMPORTANT: Your previous reply could not be parsed. Reply with the JSON object only, starting with { and ending with }.";
+			}
+			$text = self::call_ai( $system, $prompt );
+			if ( is_wp_error( $text ) ) {
+				return $text;
+			}
+			$data = self::parse_json( $text );
 		}
-
-		$data = self::parse_json( $text );
 		if ( ! $data ) {
-			return new WP_Error( 'aimg_parse', 'Could not read the AI response. Try again or pick another model.' );
+			$snippet = mb_substr( trim( preg_replace( '/\s+/', ' ', wp_strip_all_tags( $text ) ) ), 0, 160 );
+			return new WP_Error( 'aimg_parse', 'Could not read the AI response after 2 tries. The model replied: "' . $snippet . '…" Try a different model.' );
 		}
 
 		return [
@@ -590,12 +715,11 @@ final class AIMG_Plugin {
 				<textarea id="aimg-desc" class="widefat" rows="3"><?php echo esc_textarea( $m['description'] ); ?></textarea>
 			</p>
 			<p>
-				<select id="aimg-mode">
-					<option value="both">Generate both</option>
-					<option value="title">Title only</option>
-					<option value="description">Description only</option>
-				</select>
-				<button type="button" class="button button-primary" id="aimg-generate">✨ Generate with AI</button>
+				<span class="aimg-gen-buttons">
+					<button type="button" class="button aimg-gen" data-mode="title">✨ Title</button>
+					<button type="button" class="button aimg-gen" data-mode="description">✨ Description</button>
+					<button type="button" class="button aimg-gen" data-mode="both">✨ Both</button>
+				</span>
 				<button type="button" class="button" id="aimg-save">Save meta</button>
 				<span id="aimg-status" style="margin-left:8px"></span>
 			</p>
@@ -888,12 +1012,11 @@ final class AIMG_Plugin {
 				</label>
 				<div style="margin-left:6em"><small class="aimg-qe-count-desc"></small></div>
 				<p style="margin-left:6em">
-					<select class="aimg-qe-mode">
-						<option value="both">Generate both</option>
-						<option value="title">Title only</option>
-						<option value="description">Description only</option>
-					</select>
-					<button type="button" class="button button-primary aimg-qe-generate">✨ Generate with AI</button>
+					<span class="aimg-gen-buttons">
+					<button type="button" class="button aimg-qe-gen" data-mode="title">✨ Title</button>
+					<button type="button" class="button aimg-qe-gen" data-mode="description">✨ Description</button>
+					<button type="button" class="button aimg-qe-gen" data-mode="both">✨ Both</button>
+				</span>
 					<span class="aimg-qe-status" style="margin-left:8px"></span>
 				</p>
 				<p class="description" style="margin-left:6em">Click <strong>Update</strong> below to save.</p>
@@ -1032,12 +1155,11 @@ final class AIMG_Plugin {
 				<td><textarea id="aimg-desc" class="large-text" rows="3"><?php echo esc_textarea( $m['description'] ); ?></textarea>
 				<span class="aimg-count" data-for="aimg-desc" data-max="<?php echo (int) $s['desc_max']; ?>"></span></td></tr>
 			<tr><th></th><td>
-				<select id="aimg-mode">
-					<option value="both">Generate both</option>
-					<option value="title">Title only</option>
-					<option value="description">Description only</option>
-				</select>
-				<button type="button" class="button button-primary" id="aimg-generate">✨ Generate with AI</button>
+				<span class="aimg-gen-buttons">
+					<button type="button" class="button aimg-gen" data-mode="title">✨ Title</button>
+					<button type="button" class="button aimg-gen" data-mode="description">✨ Description</button>
+					<button type="button" class="button aimg-gen" data-mode="both">✨ Both</button>
+				</span>
 				<button type="button" class="button" id="aimg-save">Save meta</button>
 				<span id="aimg-status" style="margin-left:8px"></span>
 				<p class="description">Saves to <strong><?php echo esc_html( $labels[ self::target() ] ); ?></strong> straight away. Reload the page to see it in your SEO plugin's fields before clicking Update.</p>
